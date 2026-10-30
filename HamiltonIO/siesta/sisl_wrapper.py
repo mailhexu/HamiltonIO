@@ -557,6 +557,13 @@ class SislParser:
         # nbasis = norb * 2
         mat = mat.reshape((norb, self.nR, norb, ndspin)).transpose((1, 0, 2, 3))
         HRs = np.zeros((self.nR, norb * 2, norb * 2), dtype=complex)
+        if self.ham.spin.is_noncolinear:
+            # sisl NC storage: Huu, Hdd, Re(Hud), Im(Hud), then overlap.
+            HRs[:, ::2, ::2] = mat[:, :, :, 0]
+            HRs[:, 1::2, 1::2] = mat[:, :, :, 1]
+            HRs[:, ::2, 1::2] = mat[:, :, :, 2] + 1j * mat[:, :, :, 3]
+            HRs[:, 1::2, ::2] = mat[:, :, :, 2] - 1j * mat[:, :, :, 3]
+            return HRs
         # up-up:
         HRs[:, ::2, ::2] = mat[:, :, :, 0] + 1j * mat[:, :, :, 4]
         # down-down:

@@ -87,6 +87,13 @@ if hasattr(model, 'HR_soc'):
     print(f"Max SOC strength: {model.get_max_Hsoc_abs()}")
 ```
 
+Ordinary `SislParser(..., read_H_soc=False).get_model()` accepts both
+four-component noncollinear and eight-component spin-orbit Hamiltonian storage.
+Both use interleaved AO spinors (`orbital1_up`, `orbital1_down`, …).
+The noncollinear converter excludes the overlap slot from the Hamiltonian;
+the separate overlap matrix is retained. SOC decomposition still requires
+independently available SOC operators, not just a full noncollinear Hamiltonian.
+
 ## File Format Support
 
 ### Input Files
