@@ -570,3 +570,586 @@ def test_cancel_before_first_next_allows_a_new_iterator(fixture_root, tmp_path):
         iterator.close()
         assert next(stream.iter_eigenstates()).original_index == 0
     assert not _open_descriptors_for(source)
+
+
+def test_coordinate_map_aligns_collinear_channels_and_wrapped_requests(
+    fixture_root, tmp_path
+):
+    from HamiltonIO.siesta.wfsx import SiestaWFSXParser
+
+    source, metadata, fixture = _copy_fixture_wfsx(
+        fixture_root, tmp_path, "collinear_nspin2_full"
+    )
+    points = np.array([point["fractional"] for point in fixture["kpoints"]["points"]])
+    requested = points[[4, 0, 3, 1, 2]] + [1, -2, 3]
+    mesh = {"kpoints": requested, "weights": np.full(5, 0.2)}
+    with SiestaWFSXParser(source, metadata).open(mesh) as stream:
+        blocks = list(stream.iter_eigenstates())
+        mapping = stream.map
+        np.testing.assert_array_equal(
+            mapping.record_indices, [[8, 9], [0, 1], [6, 7], [2, 3], [4, 5]]
+        )
+        assert not mapping.inverted.any()
+        np.testing.assert_allclose(mapping.mesh.kpoints, requested, atol=0, rtol=0)
+        np.testing.assert_array_equal(mapping.mesh.weights, [0.2] * 5)
+        for slot, original_k in enumerate([4, 0, 3, 1, 2]):
+            for spin in (0, 1):
+                block = blocks[mapping.record_indices[slot, spin]]
+                assert block.spin == spin
+                np.testing.assert_array_equal(block.kpoint, points[original_k])
+        with pytest.raises(ValueError):
+            mapping.record_indices[0, 0] = 0
+
+
+def test_folded_scalar_map_preserves_full_and_subset_quadrature(fixture_root, tmp_path):
+    from HamiltonIO.siesta.wfsx import InvalidKWeights, SiestaWFSXParser
+
+    source, metadata, fixture = _copy_fixture_wfsx(
+        fixture_root, tmp_path, "collinear_nspin2_reduced"
+    )
+    points = np.array(
+        [row["selected_fractional"] for row in fixture["kpoints"]["fold_map"]]
+    )
+    original = {"kpoints": points, "weights": np.full(5, 0.2)}
+    metadata["scf_mesh"] = original
+    with SiestaWFSXParser(source, metadata).open(
+        original, reduce_scalar=True
+    ) as stream:
+        mapping = stream.map
+        np.testing.assert_array_equal(
+            mapping.record_indices, [[0, 1], [2, 3], [4, 5], [2, 3], [4, 5]]
+        )
+        np.testing.assert_array_equal(
+            mapping.inverted[:, 0], [False, False, False, True, True]
+        )
+        assert len(mapping.representative_kpoints) == 3
+        assert mapping.symmetry_provenance == "declaration-only"
+        np.testing.assert_array_equal(mapping.mesh.weights, [0.2] * 5)
+    subset = {"kpoints": points[[1, 3]], "weights": [0.5, 0.5]}
+    with SiestaWFSXParser(source, metadata).open(subset, reduce_scalar=True) as stream:
+        np.testing.assert_array_equal(stream.map.mesh.weights, [0.5, 0.5])
+        assert len(stream.map.representative_kpoints) == 1
+
+    # Wrong original cardinalities still sum to one; a subset cannot hide them.
+    def change_folded_weights(records):
+        stride = 3 + 3 * fixture["states"]["no_u"]
+        for ik, weight in enumerate([0.4, 0.2, 0.4]):
+            for spin in (0, 1):
+                records[4 + (2 * ik + spin) * stride][4:].view(np.float64)[3] = weight
+
+    _rewrite_wfsx_records(source, change_folded_weights)
+    with pytest.raises(InvalidKWeights):
+        with SiestaWFSXParser(source, metadata).open(subset):
+            pytest.fail("subset concealed wrong original folded cardinalities")
+
+
+def _permute_wfsx_k_groups(path, fixture, order):
+    nch = 2 if fixture["spin"]["nspin"] == 2 else 1
+    nbasis = fixture["states"]["no_u"] * (
+        2 if fixture["spin"]["nspin"] in (4, 8) else 1
+    )
+    stride = 3 + 3 * nbasis
+
+    def reorder(records):
+        groups = [
+            records[4 + ik * nch * stride : 4 + (ik + 1) * nch * stride]
+            for ik in range(len(order))
+        ]
+        output = records[:4]
+        for new_index, old_index in enumerate(order):
+            group = groups[old_index]
+            for spin in range(nch):
+                group[spin * stride][:4].view(np.int32)[0] = new_index + 1
+            output.extend(group)
+        records[:] = output
+
+    _rewrite_wfsx_records(path, reorder)
+
+
+def _stage_mapped_operators(parser, mesh, reduce_scalar):
+    from HamiltonIO.siesta.wfsx import SiestaWFSXParser
+
+    assert isinstance(parser, SiestaWFSXParser)
+    operators = {}
+    with parser.open(mesh, reduce_scalar=reduce_scalar) as stream:
+        mapping = stream.map
+        for block in stream.iter_eigenstates():
+            if block.representative_index is None:
+                continue
+            c = block.coefficients.conj() if block.conjugated else block.coefficients
+            dual = np.linalg.solve(c, np.eye(len(c))).conj().T
+            pair = ((dual * block.eigenvalues) @ dual.conj().T, dual @ dual.conj().T)
+            key = (block.representative_index, block.spin)
+            if block.stage:
+                assert key not in operators
+                operators[key] = pair
+            else:
+                for actual, expected in zip(pair, operators[key]):
+                    np.testing.assert_allclose(actual, expected, atol=2e-5, rtol=1e-5)
+        aligned = []
+        for slot, representative in enumerate(mapping.representative_indices):
+            channel_operators = []
+            for spin in stream.channels:
+                pair = operators[(representative, spin)]
+                channel_operators.append(
+                    [
+                        matrix.conj()
+                        if mapping.representative_inverted[slot]
+                        else matrix
+                        for matrix in pair
+                    ]
+                )
+            aligned.append(channel_operators)
+    return np.array(aligned), mapping
+
+
+def test_shuffled_full_and_folded_scalar_operator_maps_agree(fixture_root, tmp_path):
+    from HamiltonIO.siesta.wfsx import SiestaWFSXParser
+
+    full_dir, reduced_dir = tmp_path / "full", tmp_path / "reduced"
+    full_dir.mkdir()
+    reduced_dir.mkdir()
+    full, full_metadata, full_fixture = _copy_fixture_wfsx(
+        fixture_root, full_dir, "collinear_nspin2_full"
+    )
+    reduced, reduced_metadata, reduced_fixture = _copy_fixture_wfsx(
+        fixture_root, reduced_dir, "collinear_nspin2_reduced"
+    )
+    points = np.array(
+        [point["fractional"] for point in full_fixture["kpoints"]["points"]]
+    )
+    original = {"kpoints": points, "weights": [0.2] * 5}
+    reduced_metadata["scf_mesh"] = original
+    # First validate original full-SCF unit cardinality, then internally reduce.
+    full_metadata["weight_semantics"] = "scf-folded"
+    full_metadata["scf_mesh"] = original
+
+    def uniform_weights(records):
+        stride = 3 + 3 * full_fixture["states"]["no_u"]
+        for record in range(10):
+            records[4 + record * stride][4:].view(np.float64)[3] = 0.2
+
+    _rewrite_wfsx_records(full, uniform_weights)
+    _permute_wfsx_k_groups(full, full_fixture, [3, 0, 4, 2, 1])
+    _permute_wfsx_k_groups(reduced, reduced_fixture, [2, 0, 1])
+    mesh = {"kpoints": points[[2, 4, 0, 3, 1]] + [2, 0, -1], "weights": [0.2] * 5}
+    full_ops, full_map = _stage_mapped_operators(
+        SiestaWFSXParser(full, full_metadata), mesh, True
+    )
+    reduced_ops, reduced_map = _stage_mapped_operators(
+        SiestaWFSXParser(reduced, reduced_metadata), mesh, True
+    )
+    np.testing.assert_allclose(reduced_ops, full_ops, atol=2e-5, rtol=1e-5)
+    assert (
+        len(full_map.representative_kpoints)
+        == len(reduced_map.representative_kpoints)
+        == 3
+    )
+    assert full_map.requires_operator_validation
+    assert not reduced_map.requires_operator_validation
+
+
+def test_spinor_map_never_completes_missing_inverse_records(fixture_root, tmp_path):
+    from HamiltonIO.siesta.wfsx import (
+        MissingKPoint,
+        SiestaWFSXParser,
+        UnsupportedSpinMode,
+    )
+
+    source, metadata, fixture = _copy_fixture_wfsx(
+        fixture_root, tmp_path, "noncollinear_nspin4_full"
+    )
+    points = np.array([row["fractional"] for row in fixture["kpoints"]["points"]])
+    original = {"kpoints": points, "weights": [0.2] * 5}
+    metadata["scf_mesh"] = original
+    with pytest.raises(UnsupportedSpinMode):
+        with SiestaWFSXParser(source, metadata).open(original, reduce_scalar=True):
+            pytest.fail("spinor scalar reduction accepted")
+    # Coordinate-only test mutation: move one full spinor record away, retaining
+    # every state. This is not claimed to be a new physical producer calculation.
+    stride = 3 + 3 * 2 * fixture["states"]["no_u"]
+
+    def move_record(records):
+        records[4][4:].view(np.float64)[2] += 0.001
+
+    _rewrite_wfsx_records(source, move_record)
+    metadata["weight_semantics"] = "selected-list"
+
+    def selected_weights(records):
+        for ik in range(5):
+            records[4 + ik * stride][4:].view(np.float64)[3] = 1.0
+
+    _rewrite_wfsx_records(source, selected_weights)
+    with pytest.raises(MissingKPoint):
+        with SiestaWFSXParser(source, metadata).open(original):
+            pytest.fail("spinor inverse reconstruction accepted")
+
+
+@pytest.mark.parametrize(
+    "condition",
+    ["absent", "real_hamiltonian", "no_soc", "no_orbital_field", "no_spin_spiral"],
+)
+def test_scalar_inverse_requires_every_symmetry_declaration(
+    fixture_root, tmp_path, condition
+):
+    from HamiltonIO.siesta.wfsx import MissingMetadata, SiestaWFSXParser
+
+    source, metadata, fixture = _copy_fixture_wfsx(
+        fixture_root, tmp_path, "collinear_nspin2_reduced"
+    )
+    mesh = {
+        "kpoints": [
+            row["selected_fractional"] for row in fixture["kpoints"]["fold_map"]
+        ],
+        "weights": [0.2] * 5,
+    }
+    metadata["scf_mesh"] = mesh
+    if condition == "absent":
+        metadata.pop("scalar_symmetry")
+    else:
+        metadata["scalar_symmetry"][condition] = False
+    with pytest.raises(MissingMetadata, match="scalar_symmetry"):
+        with SiestaWFSXParser(source, metadata).open(mesh):
+            pytest.fail("undeclared scalar symmetry accepted")
+    assert not _open_descriptors_for(source)
+
+
+@pytest.mark.parametrize(
+    "points,weights,category",
+    [
+        ([[0, 0, 0], [1, 0, 0]], [0.5, 0.5], "AmbiguousKPoint"),
+        ([[0, 0, 0], [0, 0, 0.5e-8]], [0.5, 0.5], "AmbiguousKPoint"),
+        ([[0, 0, 0], [0, 0, 0.2]], [0.2, 0.8], "InvalidKWeights"),
+        ([[0, 0, 0.137]], [1.0], "MissingKPoint"),
+    ],
+)
+def test_map_refuses_ambiguous_missing_or_nonuniform_requested_domain(
+    fixture_root, tmp_path, points, weights, category
+):
+    import HamiltonIO.siesta.wfsx as api
+
+    source, metadata, _ = _copy_fixture_wfsx(
+        fixture_root, tmp_path, "collinear_nspin2_full"
+    )
+    with pytest.raises(getattr(api, category)):
+        with api.SiestaWFSXParser(source, metadata).open(
+            {"kpoints": points, "weights": weights}
+        ):
+            pytest.fail("invalid requested quadrature accepted")
+    assert not _open_descriptors_for(source)
+
+
+def test_folded_mapping_requires_original_scf_domain(fixture_root, tmp_path):
+    from HamiltonIO.siesta.wfsx import MissingMetadata, SiestaWFSXParser
+
+    source, metadata, _ = _copy_fixture_wfsx(
+        fixture_root, tmp_path, "collinear_nspin2_reduced"
+    )
+    with pytest.raises(MissingMetadata, match="scf_mesh"):
+        with SiestaWFSXParser(source, metadata).open(
+            {"kpoints": [[0, 0, 0]], "weights": [1.0]}
+        ):
+            pytest.fail("requested subset substituted for original SCF domain")
+
+
+@pytest.mark.parametrize("offset", [0, 0.5e-8, 1.5e-8])
+def test_duplicate_and_ambiguous_export_coordinates_are_rejected(
+    fixture_root, tmp_path, offset
+):
+    from HamiltonIO.siesta.wfsx import AmbiguousKPoint, SiestaWFSXParser
+
+    source, metadata, fixture = _copy_fixture_wfsx(
+        fixture_root, tmp_path, "collinear_nspin2_full"
+    )
+    stride = 3 + 3 * fixture["states"]["no_u"]
+    cell_z = metadata["cell_angstrom"][2][2]
+    # Cartesian header coordinate conversion only; no physical operator claim.
+    from sisl.unit.siesta import unit_convert
+
+    cart_delta = offset * 2 * np.pi / (cell_z * unit_convert("Ang", "Bohr"))
+
+    def near_duplicate(records):
+        first = records[4][4:].view(np.float64)[:3].copy()
+        for spin in (0, 1):
+            target = records[4 + (2 + spin) * stride][4:].view(np.float64)
+            target[:3] = first
+            target[2] += cart_delta
+
+    _rewrite_wfsx_records(source, near_duplicate)
+    original_point = fixture["kpoints"]["points"][0]["fractional"]
+    requested = np.array(original_point) + [0, 0, offset / 2]
+    with pytest.raises(AmbiguousKPoint):
+        with SiestaWFSXParser(source, metadata).open(
+            {"kpoints": [requested], "weights": [1.0]}
+        ):
+            pytest.fail("ambiguous exported coordinates accepted")
+
+
+@pytest.mark.parametrize(
+    "selected,expected_representatives", [([0], 1), ([1, 3], 1), ([1, 2], 2)]
+)
+def test_gamma_closed_and_nonclosed_subsets_never_extend_requested_domain(
+    fixture_root, tmp_path, selected, expected_representatives
+):
+    from HamiltonIO.siesta.wfsx import SiestaWFSXParser
+
+    source, metadata, fixture = _copy_fixture_wfsx(
+        fixture_root, tmp_path, "collinear_nspin2_full"
+    )
+    points = np.array([row["fractional"] for row in fixture["kpoints"]["points"]])
+    mesh = {
+        "kpoints": points[selected],
+        "weights": np.full(len(selected), 1 / len(selected)),
+    }
+    with SiestaWFSXParser(source, metadata).open(mesh, reduce_scalar=True) as stream:
+        np.testing.assert_array_equal(stream.map.mesh.kpoints, mesh["kpoints"])
+        np.testing.assert_array_equal(stream.map.mesh.weights, mesh["weights"])
+        assert len(stream.map.representative_kpoints) == expected_representatives
+        assert len(stream.map.record_indices) == len(selected)
+
+
+def test_full_spinor_permuted_map_preserves_native_operators(
+    fixture_root, tmp_path, monkeypatch
+):
+    from HamiltonIO.siesta.sisl_wrapper import SislParser
+    from HamiltonIO.siesta.wfsx import SiestaWFSXParser
+
+    source, metadata, fixture = _copy_fixture_wfsx(
+        fixture_root, tmp_path, "noncollinear_nspin4_full"
+    )
+    points = np.array([row["fractional"] for row in fixture["kpoints"]["points"]])
+    metadata["scf_mesh"] = {"kpoints": points, "weights": [0.2] * 5}
+    _permute_wfsx_k_groups(source, fixture, [3, 1, 4, 0, 2])
+    mesh = {"kpoints": points[[2, 4, 0, 3, 1]], "weights": [0.2] * 5}
+    ham = sisl.get_sile(
+        str(fixture_root / "noncollinear_nspin4_full" / fixture["files"]["hsx"])
+    ).read_hamiltonian()
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("mapped import attempted ordinary parsing or diagonalization")
+
+    import scipy.linalg
+
+    for module in (np.linalg, scipy.linalg):
+        for name in ("eig", "eigh", "eigvals", "eigvalsh"):
+            monkeypatch.setattr(module, name, forbidden)
+    monkeypatch.setattr(SislParser, "__init__", forbidden)
+    real_get_sile = sisl.get_sile
+
+    def wfsx_only(path, *args, **kwargs):
+        assert Path(path).resolve() == source
+        return real_get_sile(path, *args, **kwargs)
+
+    monkeypatch.setattr(sisl, "get_sile", wfsx_only)
+    operators, mapping = _stage_mapped_operators(
+        SiestaWFSXParser(source, metadata), mesh, False
+    )
+    assert not mapping.inverted.any()
+    assert not mapping.representative_inverted.any()
+    assert len(mapping.representative_kpoints) == 5
+    for slot, point in enumerate(mesh["kpoints"]):
+        np.testing.assert_allclose(
+            operators[slot, 0, 0],
+            ham.Hk(k=point.copy(), gauge="R", format="array"),
+            atol=2e-5,
+            rtol=1e-5,
+        )
+        np.testing.assert_allclose(
+            operators[slot, 0, 1],
+            ham.Sk(k=point.copy(), gauge="R", format="array"),
+            atol=2e-5,
+            rtol=1e-5,
+        )
+
+
+def test_nonzero_self_inverse_coordinate_is_not_doubled(fixture_root, tmp_path):
+    from sisl.unit.siesta import unit_convert
+
+    from HamiltonIO.siesta.wfsx import SiestaWFSXParser
+
+    source, metadata, fixture = _copy_fixture_wfsx(
+        fixture_root, tmp_path, "collinear_nspin2_full"
+    )
+    stride = 3 + 3 * fixture["states"]["no_u"]
+    cart_z = (
+        0.5
+        * 2
+        * np.pi
+        / (metadata["cell_angstrom"][2][2] * unit_convert("Ang", "Bohr"))
+    )
+
+    # Synthetic coordinate-only header edge: test reciprocal matching/counting,
+    # not the physical operator at this new coordinate.
+    def half_coordinate(records):
+        for spin in (0, 1):
+            records[4 + (4 + spin) * stride][4:].view(np.float64)[:3] = [0, 0, cart_z]
+
+    _rewrite_wfsx_records(source, half_coordinate)
+    mesh = {"kpoints": [[0, 0, -0.5]], "weights": [1.0]}
+    with SiestaWFSXParser(source, metadata).open(mesh, reduce_scalar=True) as stream:
+        assert stream.map.record_indices.tolist() == [[4, 5]]
+        assert len(stream.map.representative_kpoints) == 1
+        assert not stream.map.representative_inverted.any()
+        assert not stream.map.requires_operator_validation
+        np.testing.assert_array_equal(stream.map.mesh.weights, [1.0])
+
+
+def test_review_mixed_closure_disables_optional_internal_reduction(
+    fixture_root, tmp_path
+):
+    from HamiltonIO.siesta.wfsx import SiestaWFSXParser
+
+    source, metadata, _ = _copy_fixture_wfsx(
+        fixture_root, tmp_path, "collinear_nspin2_full"
+    )
+    mesh = {"kpoints": [[0, 0, 0.2], [0, 0, -0.2], [0, 0, 0.4]], "weights": [1 / 3] * 3}
+    with SiestaWFSXParser(source, metadata).open(mesh, reduce_scalar=True) as stream:
+        assert len(stream.map.representative_kpoints) == 3
+        assert not stream.map.requires_operator_validation
+        np.testing.assert_array_equal(stream.map.mesh.kpoints, mesh["kpoints"])
+        np.testing.assert_array_equal(stream.map.mesh.weights, mesh["weights"])
+
+
+@pytest.mark.parametrize("domain", ["requested", "scf"])
+def test_review_total_quadrature_weight_is_checked(fixture_root, tmp_path, domain):
+    from HamiltonIO.siesta.wfsx import InvalidKWeights, SiestaWFSXParser
+
+    source, metadata, fixture = _copy_fixture_wfsx(
+        fixture_root, tmp_path, "scalar_nspin1"
+    )
+    points = [row["fractional"] for row in fixture["kpoints"]["points"]]
+    mesh = {"kpoints": points, "weights": [0.2] * 5}
+    metadata["scf_mesh"] = dict(mesh)
+    if domain == "requested":
+        mesh["weights"] = [0.200000005] * 5
+    else:
+        metadata["scf_mesh"]["weights"] = [0.200000005] * 5
+    with pytest.raises(InvalidKWeights):
+        with SiestaWFSXParser(source, metadata).open(mesh):
+            pytest.fail("aggregate normalization outside 1e-8 was accepted")
+
+
+@pytest.mark.parametrize(
+    "fixture_name", ["collinear_nspin2_full", "noncollinear_nspin4_full"]
+)
+def test_review_repeated_record_transform_assignment_is_ambiguous(
+    fixture_root, tmp_path, fixture_name
+):
+    from HamiltonIO.siesta.wfsx import AmbiguousKPoint, SiestaWFSXParser
+
+    source, metadata, fixture = _copy_fixture_wfsx(fixture_root, tmp_path, fixture_name)
+    points = [row["fractional"] for row in fixture["kpoints"]["points"]]
+    if metadata["weight_semantics"] == "scf-folded":
+        metadata["scf_mesh"] = {"kpoints": points, "weights": [0.2] * 5}
+    metadata["scalar_symmetry"] = {}
+    mesh = {"kpoints": [[0, 0, 0.75e-8], [0, 0, -0.75e-8]], "weights": [0.5, 0.5]}
+    with pytest.raises(AmbiguousKPoint):
+        with SiestaWFSXParser(source, metadata).open(mesh):
+            pytest.fail("two direct requests silently shared a single record")
+
+
+@pytest.mark.parametrize("order", [[1, 2, 0], [1, 0, 2], [0, 1, 2]])
+def test_review_overlapping_inverse_neighborhoods_are_ambiguous(
+    fixture_root, tmp_path, order
+):
+    from sisl.unit.siesta import unit_convert
+
+    from HamiltonIO.siesta.wfsx import AmbiguousKPoint, SiestaWFSXParser
+
+    source, metadata, fixture = _copy_fixture_wfsx(
+        fixture_root, tmp_path, "collinear_nspin2_full"
+    )
+    z = np.array([0.2, -0.2 + 0.75e-8, -0.2 - 0.75e-8, 0.33, 0.45])
+    stride = 3 + 3 * fixture["states"]["no_u"]
+    cart = (
+        z * 2 * np.pi / (metadata["cell_angstrom"][2][2] * unit_convert("Ang", "Bohr"))
+    )
+
+    # Synthetic coordinate-only stress case; no physical operator claim.
+    def overlap(records):
+        for ik in range(5):
+            for spin in (0, 1):
+                records[4 + (2 * ik + spin) * stride][4:].view(np.float64)[:3] = [
+                    0,
+                    0,
+                    cart[ik],
+                ]
+
+    _rewrite_wfsx_records(source, overlap)
+    mesh = {"kpoints": [[0, 0, z[index]] for index in order], "weights": [1 / 3] * 3}
+    with pytest.raises(AmbiguousKPoint):
+        with SiestaWFSXParser(source, metadata).open(mesh, reduce_scalar=True):
+            pytest.fail("overlapping inverse groups accepted")
+
+
+@pytest.mark.parametrize("where", ["requested", "exported"])
+def test_review_tiny_negative_gamma_coordinate_matches_periodically(
+    fixture_root, tmp_path, where
+):
+    from HamiltonIO.siesta.wfsx import SiestaWFSXParser
+
+    source, metadata, fixture = _copy_fixture_wfsx(
+        fixture_root, tmp_path, "collinear_nspin2_full"
+    )
+    point = [-1e-20, 0, 0] if where == "requested" else [0, 0, 0]
+    if where == "exported":
+        stride = 3 + 3 * fixture["states"]["no_u"]
+
+        def tiny_negative(records):
+            for spin in (0, 1):
+                records[4 + spin * stride][4:].view(np.float64)[0] = -1e-20
+
+        _rewrite_wfsx_records(source, tiny_negative)
+    mesh = {"kpoints": [point], "weights": [1.0]}
+    with SiestaWFSXParser(source, metadata).open(mesh) as stream:
+        np.testing.assert_array_equal(stream.map.record_indices, [[0, 1]])
+        np.testing.assert_array_equal(stream.map.mesh.kpoints, [point])
+        assert not stream.map.inverted.any()
+
+
+@pytest.mark.parametrize("reduce_scalar", [False, True])
+def test_review_source_equivalence_must_agree_with_requested_inverse_orbits(
+    fixture_root, tmp_path, reduce_scalar
+):
+    from itertools import permutations
+
+    from sisl.unit.siesta import unit_convert
+
+    from HamiltonIO.siesta.wfsx import AmbiguousKPoint, SiestaWFSXParser
+
+    source, metadata, fixture = _copy_fixture_wfsx(
+        fixture_root, tmp_path, "collinear_nspin2_full"
+    )
+    source_z = np.array([0.2, -0.199999993, 0.200000025, 0.33, 0.45])
+    requested_z = np.array([0.199999993, -0.199999993, -0.200000007, 0.200000016])
+    stride = 3 + 3 * fixture["states"]["no_u"]
+    cart = (
+        source_z
+        * 2
+        * np.pi
+        / (metadata["cell_angstrom"][2][2] * unit_convert("Ang", "Bohr"))
+    )
+
+    # Synthetic tolerance-edge header coordinates. Complete original states
+    # are retained, but no physical operator is claimed at these new points.
+    def disagreeing_orbits(records):
+        for ik in range(5):
+            for spin in (0, 1):
+                records[4 + (2 * ik + spin) * stride][4:].view(np.float64)[:3] = [
+                    0,
+                    0,
+                    cart[ik],
+                ]
+
+    _rewrite_wfsx_records(source, disagreeing_orbits)
+    parser = SiestaWFSXParser(source, metadata)
+    for order in permutations(range(4)):
+        mesh = {
+            "kpoints": [[0, 0, requested_z[index]] for index in order],
+            "weights": [0.25] * 4,
+        }
+        with pytest.raises(AmbiguousKPoint):
+            with parser.open(mesh, reduce_scalar=reduce_scalar):
+                pytest.fail(
+                    f"inconsistent source/requested orbits accepted for {order}"
+                )

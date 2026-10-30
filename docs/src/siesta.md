@@ -100,7 +100,7 @@ independently available SOC operators, not just a full noncollinear Hamiltonian.
 - **`.fdf`**: Main SIESTA input file
 - **`.nc`**: NetCDF output with Hamiltonian data
 - **`.HSX`**: Hamiltonian and overlap matrices
-- **`.WFSX`**: Wavefunctions; see the context-managed `SiestaWFSXParser` stream below (the existing `SislWFSXWrapper` remains a separate interface).
+- **`.WFSX`**: Complete wavefunctions; use the context-managed `SiestaWFSXParser` stream and explicit coordinate/spin map below.
 
 ### Reading Examples
 ```python
@@ -278,30 +278,6 @@ if model.split_soc:
         print(f"  Level {i}: {shift:.3f} eV")
 ```
 
-### Wavefunction Analysis (WFSX)
-
-```python
-from HamiltonIO.siesta import SislWFSXWrapper
-import sisl
-
-# Read geometry and wavefunction data
-geom = sisl.get_sile("siesta.fdf").read_geometry()
-wfsx = sisl.get_sile("siesta.WFSX")
-ham = sisl.get_sile("siesta.fdf").read_hamiltonian()
-
-# Create wrapper
-wrapper = SislWFSXWrapper(
-    sisl_hamiltonian=ham,
-    geom=geom,
-    wfsx_sile=wfsx,
-    spin=ham.spin
-)
-
-# Access wavefunctions
-kpts = [[0, 0, 0], [0.25, 0, 0]]
-evals, evecs = wrapper.find_all(kpts)
-```
-
 ### Complete streamed WFSX states
 
 For a Hamiltonian-independent import, use `HamiltonIO.siesta.wfsx.SiestaWFSXParser`. This API requires explicit flat metadata supplied by the consumer; it does not read `.fdf`, `.HSX`, `.nc`, Hamiltonian or overlap files, and does not diagonalize a Hamiltonian.
@@ -348,7 +324,7 @@ For `nspin=2`, spin channels 0 and 1 are separate records. For `nspin=4` and `ns
 
 The `with parser.open()` context owns the source and closes it on exhaustion, early exit, or an iteration error. A canceled iterator that has not yielded can be replaced within the same open context. Metadata is validated before the WFSX file is opened. Missing metadata/provenance raises `MissingMetadata`; inconsistent declarations or records raise `InconsistentMetadata`. This stream also reports `IncompleteSpectrum`, `InvalidKWeights`, `UnsupportedSpinMode`, and `UnknownGauge`. Native header/record parsing failures become `IncompleteSpectrum` with the original exception chained and owned handles closed. HamiltonIO defines additional owned error categories for coordinate mapping and downstream spectral preparation; this stream alone does not perform symmetry reduction or operator modifications.
 
-This is the package API for complete WFSX streaming. Do not use the imported legacy reader's `SiestaWFSXParser.read()`/`WFSXData` interface; it is replaced by this explicit-metadata, context-managed API. The existing `SislWFSXWrapper` documentation above is retained pending its separately scoped migration.
+The explicit-metadata context-managed stream and map replace the old eager WFSX reader and broken Hamiltonian-loading wrapper. No compatibility aliases or automatic H/S fallback are provided.
 
 The WFSX fixture tests use the pinned TB2J fixture source at commit `743598c`; set `TB2J_WFSX_FIXTURES` to that checkout's `tests/siesta_wfsx_fixtures` directory rather than copying or maintaining divergent fixtures. From the HamiltonIO checkout, the documented invocation is:
 
@@ -358,6 +334,49 @@ rtk env PYTHONPATH=. TB2J_WFSX_FIXTURES=/path/to/TB2J/tests/siesta_wfsx_fixtures
 ```
 
 The numerical energy and gauge conventions are governed by MathDoc `tb2j/siesta-wfsx-spectral` in the shared TB2J Project's `mathdocs/` authority. This API description does not duplicate its derivations or imply downstream exchange, Green-function, or performance results.
+
+### Coordinate and spin lookup
+
+Pass an explicit requested mesh to `open`. Coordinates are fractional and matched modulo reciprocal integers, with componentwise absolute tolerance `1e-8` and zero relative tolerance. Requested weights must be explicit, positive and uniform; their sum must separately equal one within absolute `1e-8` and zero relative tolerance. A selected subset defines its own quadrature. File order and requested order need not agree.
+
+```python
+mesh = {"kpoints": requested_fractional_kpoints, "weights": requested_weights}
+# Required only for SCF-folded source weights; this is the ORIGINAL full SCF
+# domain, not a requested subset or a list of folded representatives.
+metadata["scf_mesh"] = {
+    "kpoints": original_full_scf_kpoints,
+    "weights": original_full_scf_weights,
+}
+metadata["scalar_symmetry"] = {
+    "real_hamiltonian": True,
+    "no_soc": True,
+    "no_orbital_field": True,
+    "no_spin_spiral": True,
+}
+parser = SiestaWFSXParser("siesta.WFSX", metadata)
+with parser.open(mesh, reduce_scalar=True) as source:
+    mapping = source.map
+    # Shapes: (nrequested, nchannels); original file record ordinals, and
+    # whether conjugating that scalar coefficient record gives the request.
+    print(mapping.record_indices, mapping.inverted)
+    for block in source.iter_eigenstates():
+        if block.representative_index is None:
+            continue  # Extra export outside this requested domain.
+        canonical_c = block.coefficients.conj() if block.conjugated else block.coefficients
+        # Stage only block.stage records. Other records for the representative
+        # must validate its operators before a downstream consumer uses folding.
+```
+
+`reduce_scalar=False` is the default. Missing exported scalar partners can still be reconstructed when all four symmetry declarations are true. `reduce_scalar=True` additionally groups explicitly exported inverse partners only when the entire requested domain is inversion-closed and every inverse match is unique and mutual. Optional internal grouping is disabled for a non-closed domain, including one with some paired points; no missing point is added and no requested weight changes. Gamma and other self-inverse coordinates are counted once. Collinear channels remain independent. Spinors (`nspin=4` or `8`) require direct full-grid lookup; requesting scalar reduction raises `UnsupportedSpinMode`, and a missing spinor point raises `MissingKPoint`.
+
+`scf-folded` validates every original export weight against the original full SCF domain before any subset selection or internal grouping. An explicit or self-inverse record serves one original slot; an inversion representative serves two. A `selected-list` export instead requires raw unit weights and uses only the consumer's explicit integration weights. Neither path renormalizes a selected subset of SCF weights.
+
+The frozen map exposes `mesh`, `record_indices`, `inverted`, `representative_indices`, `representative_inverted`, `representative_kpoints`, `stage_record_indices`, `record_representatives`, `record_conjugated`, `requires_operator_validation`, and `symmetry_provenance`. Representative indices select canonical requested coordinates; `representative_inverted` transforms their scalar states to each requested slot. Stage records are the earliest original records for each representative/channel, so they precede any partner validation records. Blocks retain their original coordinate and coefficients; their `conjugated` flag transforms to the representative coordinate. This is an O(nk) staging plan, not an all-k coefficient cache.
+
+`symmetry_provenance="declaration-only"` identifies reconstruction without an exported partner. When both partners are supplied and internally grouped, `requires_operator_validation=True` and provenance reports `exported-partners-require-operator-validation`. A downstream spectral consumer must check their normalization/generalized eigenpairs or recovered operators before using this grouping. Coordinate matching alone cannot certify operator symmetry. No same-complex-energy Green conjugation or twice-real shortcut is implied.
+
+Duplicate/ambiguous requested or exported coordinates raise `AmbiguousKPoint`. Missing coordinates raise `MissingKPoint`; absent symmetry or original SCF declarations raise `MissingMetadata`; invalid integration weights raise `InvalidKWeights`. All arrays in the mesh and map are read-only.
+
 
 ## Integration with HamiltonIO
 

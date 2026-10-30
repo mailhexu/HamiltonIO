@@ -113,6 +113,7 @@ class WFSXMetadata:
     gauge: str
     spinor_layout: str | None
     scalar_symmetry: Mapping[str, bool]
+    scf_mesh: WFSXMesh | None = None
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> WFSXMetadata:
@@ -236,6 +237,9 @@ class WFSXMetadata:
             gauge,
             layout,
             MappingProxyType(dict(symmetry)),
+            None
+            if data.get("scf_mesh") is None
+            else WFSXMesh.from_mapping(data["scf_mesh"]),
         )
 
     @property
@@ -245,6 +249,261 @@ class WFSXMetadata:
     @property
     def nbasis(self) -> int:
         return self.no_u * (2 if self.nspin in (4, 8) else 1)
+
+
+@dataclass(frozen=True)
+class WFSXMesh:
+    """Explicit uniform integration domain, independent of export weights."""
+
+    kpoints: np.ndarray
+    weights: np.ndarray
+
+    def __post_init__(self):
+        points = np.array(self.kpoints, dtype=float, copy=True)
+        if (
+            points.ndim != 2
+            or points.shape[1] != 3
+            or not len(points)
+            or not np.isfinite(points).all()
+        ):
+            raise MissingMetadata(
+                "mesh.kpoints: supply finite fractional shape (nk, 3)"
+            )
+        weights = _array(self.weights, (len(points),), "mesh.weights")
+        if (
+            np.any(weights <= 0)
+            or not np.allclose(weights, 1.0 / len(points), atol=1e-8, rtol=0)
+            or not np.isclose(weights.sum(), 1.0, atol=1e-8, rtol=0)
+        ):
+            raise InvalidKWeights(
+                "mesh.weights: supply explicit uniform normalized quadrature"
+            )
+        _coordinate_tree(points, "requested mesh")
+        points.flags.writeable = False
+        object.__setattr__(self, "kpoints", points)
+        object.__setattr__(self, "weights", weights)
+
+    @classmethod
+    def from_mapping(cls, mesh):
+        if isinstance(mesh, cls):
+            return cls(mesh.kpoints, mesh.weights)
+        if not isinstance(mesh, Mapping):
+            raise MissingMetadata("mesh: supply kpoints and explicit uniform weights")
+        return cls(_required(mesh, "kpoints"), _required(mesh, "weights"))
+
+
+def _coordinate_tree(points, label):
+    from scipy.spatial import cKDTree
+
+    wrapped = np.mod(points, 1.0)
+    # Float64 remainder of a tiny negative value can round to exactly 1.
+    # Keep the tree's storage in [0, 1), preserving exposed source coordinates.
+    wrapped[wrapped == 1.0] = 0.0
+    tree = cKDTree(wrapped, boxsize=1.0)
+    for index, point in enumerate(tree.data):
+        if len(tree.query_ball_point(point, 1e-8, p=np.inf)) != 1:
+            raise AmbiguousKPoint(
+                f"{label}: duplicate/ambiguous coordinate {index} {points[index].tolist()}; "
+                "remove reciprocal-equivalent or near-tolerance duplicates"
+            )
+    return tree
+
+
+@dataclass(frozen=True)
+class WFSXMap:
+    """Requested (k, spin) slots mapped to original file records."""
+
+    mesh: WFSXMesh
+    record_indices: np.ndarray
+    inverted: np.ndarray
+    representative_indices: np.ndarray
+    representative_inverted: np.ndarray
+    representative_kpoints: np.ndarray
+    stage_record_indices: np.ndarray
+    record_representatives: np.ndarray
+    record_conjugated: np.ndarray
+    requires_operator_validation: bool
+    symmetry_provenance: str
+
+
+def _require_scalar_symmetry(source):
+    if source.nspin not in (1, 2):
+        raise UnsupportedSpinMode(
+            f"file {source.path}: spinor nspin={source.nspin} requires full-grid identity lookup; "
+            "disable scalar reduction and export every requested point"
+        )
+    required = ("real_hamiltonian", "no_soc", "no_orbital_field", "no_spin_spiral")
+    missing = [
+        key for key in required if source.metadata.scalar_symmetry.get(key) is not True
+    ]
+    if missing:
+        raise MissingMetadata(
+            f"file {source.path}: scalar_symmetry {missing}: supply explicit true declarations "
+            "only for a real scalar Hamiltonian without SOC, orbital field or spin spiral; "
+            "otherwise export the full requested grid without scalar reduction"
+        )
+
+
+def _resolve_slots(source, tree, points):
+    indices = np.empty(len(points), dtype=np.int64)
+    inverted = np.zeros(len(points), dtype=bool)
+    assignments = {}
+    for slot, point in enumerate(points):
+        matches = tree.query_ball_point(np.mod(point, 1.0), 1e-8, p=np.inf)
+        if len(matches) > 1:
+            raise AmbiguousKPoint(
+                f"k={point.tolist()}: remove ambiguous exported coordinates"
+            )
+        if not matches:
+            opposite = tree.query_ball_point(np.mod(-point, 1.0), 1e-8, p=np.inf)
+            if len(opposite) > 1:
+                raise AmbiguousKPoint(
+                    f"k={point.tolist()}: remove ambiguous inverse coordinates"
+                )
+            if not opposite or source.nspin in (4, 8):
+                raise MissingKPoint(
+                    f"file {source.path}: k={point.tolist()} spin={source.channels}: "
+                    "export every requested coordinate/channel"
+                )
+            _require_scalar_symmetry(source)
+            matches = opposite
+            inverted[slot] = True
+        assignment = (matches[0], bool(inverted[slot]))
+        if assignment in assignments:
+            raise AmbiguousKPoint(
+                f"file {source.path}: k={point.tolist()} repeats record/transform "
+                f"{assignment}; separate near-ambiguous requested coordinates"
+            )
+        opposite_assignment = (matches[0], not bool(inverted[slot]))
+        if opposite_assignment in assignments:
+            other = points[assignments[opposite_assignment]]
+            delta = (point + other + 0.5) % 1.0 - 0.5
+            if not np.all(np.abs(delta) <= 1e-8):
+                raise AmbiguousKPoint(
+                    f"file {source.path}: record {matches[0]} serves incompatible "
+                    f"inverse requests {other.tolist()} and {point.tolist()}; "
+                    "separate near-ambiguous requested coordinates"
+                )
+        assignments[assignment] = slot
+        indices[slot] = matches[0]
+    return indices, inverted
+
+
+def _build_map(source, mesh, reduce_scalar):
+    tree = _coordinate_tree(source.kpoints, str(source.path))
+    if reduce_scalar:
+        _require_scalar_symmetry(source)
+    # Original SCF quadrature is checked BEFORE selecting or internally folding
+    # the requested domain. Selected-list weights are never integration weights.
+    if source.metadata.weight_semantics == "scf-folded":
+        original = source.metadata.scf_mesh
+        if original is None:
+            raise MissingMetadata(
+                "scf_mesh: supply the original full SCF points and uniform weights; "
+                "the requested subset cannot establish original folded cardinalities"
+            )
+        original_indices, _ = _resolve_slots(source, tree, original.kpoints)
+        expected = np.bincount(
+            original_indices, weights=original.weights, minlength=source.nk
+        )
+        if not np.allclose(source.source_weights, expected, atol=1e-8, rtol=0):
+            raise InvalidKWeights(
+                f"file {source.path}: original SCF folded weights disagree with full-grid "
+                "coordinate cardinalities; supply the original SCF mesh or re-export"
+            )
+    indices, inverse = _resolve_slots(source, tree, mesh.kpoints)
+    nch = len(source.channels)
+    records = indices[:, None] * nch + np.arange(nch)
+    inverted = np.repeat(inverse[:, None], nch, axis=1)
+    representatives = np.full(len(indices), -1, dtype=np.int64)
+    record_representatives = np.full(source.nk, -1, dtype=np.int64)
+    conjugated = np.zeros(source.nk, dtype=bool)
+    representative_points, stage_records = [], []
+    requested_tree = _coordinate_tree(mesh.kpoints, "requested mesh")
+    inverse_slots = np.full(len(mesh.kpoints), -1, dtype=np.int64)
+    if reduce_scalar:
+        # Check EVERY inverse neighborhood before grouping: skipping already
+        # assigned slots would hide overlapping groups at tolerance boundaries.
+        for slot, point in enumerate(mesh.kpoints):
+            partners = requested_tree.query_ball_point(
+                np.mod(-point, 1.0), 1e-8, p=np.inf
+            )
+            if len(partners) > 1:
+                raise AmbiguousKPoint(
+                    f"requested k={point.tolist()}: multiple inverse matches; "
+                    "separate near-ambiguous inverse coordinates"
+                )
+            if partners:
+                inverse_slots[slot] = partners[0]
+        for slot, partner in enumerate(inverse_slots):
+            if partner >= 0 and inverse_slots[partner] != slot:
+                raise AmbiguousKPoint(
+                    "requested mesh: inverse matches are not mutual; "
+                    "separate near-ambiguous coordinates"
+                )
+    fold_requested = reduce_scalar and np.all(inverse_slots >= 0)
+    groups_by_record = {}
+    for slot, ik in enumerate(indices):
+        groups_by_record.setdefault(int(ik), []).append(slot)
+    missing_partner = bool(inverse.any())
+    validate_partners = False
+    for slot, point in enumerate(mesh.kpoints):
+        if representatives[slot] >= 0:
+            continue
+        if fold_requested:
+            group = {slot, int(inverse_slots[slot])}
+            if any(
+                index not in group
+                for member in group
+                for index in groups_by_record[int(indices[member])]
+            ):
+                raise AmbiguousKPoint(
+                    f"requested k={point.tolist()}: source-record groups disagree "
+                    "with requested inverse orbits; separate near-ambiguous coordinates"
+                )
+        else:
+            group = set(groups_by_record[int(indices[slot])])
+        source_indices = sorted({int(indices[index]) for index in group})
+        if any(representatives[index] >= 0 for index in group) or any(
+            record_representatives[ik] >= 0 for ik in source_indices
+        ):
+            raise AmbiguousKPoint(
+                f"requested k={point.tolist()}: overlapping representative groups; "
+                "separate near-ambiguous coordinates instead of reassigning a record"
+            )
+        representative = len(representative_points)
+        representative_points.append(point)
+        stage_records.append(source_indices[0] * nch + np.arange(nch))
+        validate_partners |= len(source_indices) > 1
+        for index in group:
+            representatives[index] = representative
+        for ik in source_indices:
+            record_representatives[ik] = representative
+            # MathDoc: tb2j/siesta-wfsx-spectral
+            # Only coefficient conjugation maps a scalar state to its -k state.
+            delta = (source.kpoints[ik] - point + 0.5) % 1.0 - 0.5
+            conjugated[ik] = not np.all(np.abs(delta) <= 1e-8)
+    provenance = (
+        "declaration-only"
+        if missing_partner
+        else "exported-partners-require-operator-validation"
+        if validate_partners
+        else "not-used"
+    )
+    representative_inverted = inverse ^ conjugated[indices]
+    arrays = [
+        records,
+        inverted,
+        representatives,
+        representative_inverted,
+        np.array(representative_points),
+        np.array(stage_records),
+        record_representatives,
+        conjugated,
+    ]
+    for array in arrays:
+        array.flags.writeable = False
+    return WFSXMap(mesh, *arrays, validate_partners, provenance)
 
 
 class SiestaWFSXParser:
@@ -259,10 +518,18 @@ class SiestaWFSXParser:
         self.metadata = WFSXMetadata.from_mapping(metadata)
 
     @contextmanager
-    def open(self):
-        """Own a streaming source; context exit closes even a partial iterator."""
+    def open(self, requested_mesh=None, *, reduce_scalar=False):
+        """Own a stream and optional explicit coordinate/spin lookup map."""
+        mesh = None if requested_mesh is None else WFSXMesh.from_mapping(requested_mesh)
+        if reduce_scalar and mesh is None:
+            raise MissingMetadata(
+                "requested_mesh: supply explicit quadrature for scalar reduction"
+            )
         source = WFSXSource(self.wfsx_path, self.metadata)
         try:
+            source.map = (
+                None if mesh is None else _build_map(source, mesh, reduce_scalar)
+            )
             yield source
         finally:
             source.close()
@@ -283,6 +550,9 @@ class WFSXBlock:
     coefficients: np.ndarray
     coefficient_dtype: str
     energy_dtype: str
+    representative_index: int | None = None
+    stage: bool = False
+    conjugated: bool = False
 
 
 def _close_reader(reader) -> None:
@@ -301,6 +571,7 @@ class WFSXSource:
 
         self.metadata = metadata
         self.path = path
+        self.map = None
         self._closed = False
         self._iterator = None
         self._reader = None
@@ -503,6 +774,16 @@ class WFSXSource:
                     coefficients,
                     coefficient_dtype,
                     energy_dtype,
+                    None
+                    if self.map is None or self.map.record_representatives[ik] < 0
+                    else int(self.map.record_representatives[ik]),
+                    False
+                    if self.map is None or self.map.record_representatives[ik] < 0
+                    else ordinal
+                    == self.map.stage_record_indices[
+                        self.map.record_representatives[ik], channel_index
+                    ],
+                    False if self.map is None else bool(self.map.record_conjugated[ik]),
                 )
             if count != self.nk * len(self.channels):
                 raise IncompleteSpectrum(
