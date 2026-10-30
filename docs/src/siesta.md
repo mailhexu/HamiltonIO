@@ -100,7 +100,7 @@ independently available SOC operators, not just a full noncollinear Hamiltonian.
 - **`.fdf`**: Main SIESTA input file
 - **`.nc`**: NetCDF output with Hamiltonian data
 - **`.HSX`**: Hamiltonian and overlap matrices
-- **`.WFSX`**: Wavefunctions (for SislWFSXWrapper)
+- **`.WFSX`**: Wavefunctions; see the context-managed `SiestaWFSXParser` stream below (the existing `SislWFSXWrapper` remains a separate interface).
 
 ### Reading Examples
 ```python
@@ -301,6 +301,60 @@ wrapper = SislWFSXWrapper(
 kpts = [[0, 0, 0], [0.25, 0, 0]]
 evals, evecs = wrapper.find_all(kpts)
 ```
+
+### Complete streamed WFSX states
+
+For a Hamiltonian-independent import, use `HamiltonIO.siesta.wfsx.SiestaWFSXParser`. This API requires explicit flat metadata supplied by the consumer; it does not read `.fdf`, `.HSX`, `.nc`, Hamiltonian or overlap files, and does not diagonalize a Hamiltonian.
+
+```python
+from HamiltonIO.siesta.wfsx import SiestaWFSXParser
+
+# Obtain every value below from the calculation/export that produced WFSX.
+metadata = {
+    "cell_angstrom": cell,                   # (3, 3), lattice vectors in Å
+    "positions_angstrom": positions,         # (natom, 3), in Å
+    "atom_symbols": symbols,                 # ordered by atom
+    "orbital_names_by_atom": ao_names,       # exact ordered AO labels by atom
+    "nspin": nspin,                          # 1, 2, 4, or 8
+    "fermi_energy_ev": fermi_energy,         # explicit absolute Ef, in eV
+    "fermi_source": "SIESTA output ...",     # provenance
+    "electron_count": electron_count,
+    "electron_source": "SIESTA output ...",  # provenance
+    "occupation_convention": "Fermi-Dirac",
+    "electronic_temperature_k": temperature,
+    "source_provenance": "calculation/export identifier",
+    "weight_semantics": "selected-list",     # or "scf-folded"
+    "eigenvalue_reference": "absolute-eV",
+    "gauge": "orbital",
+    "spinor_layout": None if nspin in (1, 2) else "interleaved",
+    # "scalar_symmetry": {},                 # optional explicit declarations
+}
+
+parser = SiestaWFSXParser("siesta.WFSX", metadata)
+with parser.open() as source:
+    for block in source.iter_eigenstates():
+        print(block.spin, block.kpoint, block.eigenvalues.shape,
+              block.coefficients.shape)
+```
+
+The required metadata records the lattice and positions, ordered atom/AO mapping, spin mode, absolute Fermi energy and its provenance, electron count and its provenance, Fermi-Dirac occupation convention and temperature, source provenance, k-weight semantics, and the supported raw SIESTA orbital gauge. Eigenvalues must be declared as `absolute-eV`; the reader subtracts the supplied `fermi_energy_ev` exactly once. `weight_semantics` is either `selected-list` (unit source weights) or `scf-folded` (original weights summing to one). Scalar modes use `spinor_layout=None`; `nspin=4` and `nspin=8` require `spinor_layout="interleaved"`. Optional `scalar_symmetry` is a mapping of string declarations to booleans. The metadata must describe the same ordered basis and complete spectrum as the WFSX file.
+
+Each yielded `WFSXBlock` is one complete `(k-point, spin)` record in original file order. Its `coefficients` has AO-by-state shape `(nbasis, nbasis)` and working dtype `complex128`; `eigenvalues` has shape `(nbasis,)` and is shifted to eV relative to Ef. `coefficient_dtype` and `energy_dtype` preserve the source array dtype names, so the working cast does not imply greater source precision. The block also provides `original_index`, `kpoint_index`, `spin`, fractional `kpoint`, `source_weight`, ordered `state_ids` and `original_state_ids`.
+
+For `nspin=2`, spin channels 0 and 1 are separate records. For `nspin=4` and `nspin=8`, each record is a full spinor basis with interleaved up/down AO slots and `nbasis=2*no_u`; these are not scalar channels. Coefficients use the SIESTA lattice gauge and retain the source's nonorthogonal S-normalization. The reader does not Euclidean-renormalize the columns or construct/return an overlap matrix. A caller retaining blocks across iterator steps must stage them explicitly; the reader keeps only header metadata and one record workspace.
+
+The `with parser.open()` context owns the source and closes it on exhaustion, early exit, or an iteration error. Metadata is validated before the WFSX file is opened. Missing metadata/provenance raises `MissingMetadata`; inconsistent declarations or records raise `InconsistentMetadata`. This stream also reports `IncompleteSpectrum`, `InvalidKWeights`, `UnsupportedSpinMode`, and `UnknownGauge`. HamiltonIO defines additional owned error categories for coordinate mapping and downstream spectral preparation; this stream alone does not perform symmetry reduction or operator modifications.
+
+This is the package API for complete WFSX streaming. Do not use the imported legacy reader's `SiestaWFSXParser.read()`/`WFSXData` interface; it is replaced by this explicit-metadata, context-managed API. The existing `SislWFSXWrapper` documentation above is retained pending its separately scoped migration.
+
+The WFSX fixture tests use the pinned TB2J fixture source at commit `743598c`; set `TB2J_WFSX_FIXTURES` to that checkout's `tests/siesta_wfsx_fixtures` directory rather than copying or maintaining divergent fixtures. From the HamiltonIO checkout, the documented invocation is:
+
+```bash
+rtk env PYTHONPATH=. TB2J_WFSX_FIXTURES=/path/to/TB2J/tests/siesta_wfsx_fixtures \
+  /home/hexu/projects/myenvs/mydev/bin/python -m pytest tests/test_wfsx.py
+```
+
+The numerical energy and gauge conventions are governed by MathDoc `tb2j/siesta-wfsx-spectral` in the shared TB2J Project's `mathdocs/` authority. This API description does not duplicate its derivations or imply downstream exchange, Green-function, or performance results.
 
 ## Integration with HamiltonIO
 
