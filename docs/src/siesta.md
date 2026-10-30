@@ -311,6 +311,7 @@ from HamiltonIO.siesta.wfsx import SiestaWFSXParser
 
 # Obtain every value below from the calculation/export that produced WFSX.
 metadata = {
+    "schema_version": 1,                    # required supported integer version
     "cell_angstrom": cell,                   # (3, 3), lattice vectors in Å
     "positions_angstrom": positions,         # (natom, 3), in Å
     "atom_symbols": symbols,                 # ordered by atom
@@ -339,11 +340,13 @@ with parser.open() as source:
 
 The required metadata records the lattice and positions, ordered atom/AO mapping, spin mode, absolute Fermi energy and its provenance, electron count and its provenance, Fermi-Dirac occupation convention and temperature, source provenance, k-weight semantics, and the supported raw SIESTA orbital gauge. Eigenvalues must be declared as `absolute-eV`; the reader subtracts the supplied `fermi_energy_ev` exactly once. `weight_semantics` is either `selected-list` (unit source weights) or `scf-folded` (original weights summing to one). Scalar modes use `spinor_layout=None`; `nspin=4` and `nspin=8` require `spinor_layout="interleaved"`. Optional `scalar_symmetry` is a mapping of string declarations to booleans. The metadata must describe the same ordered basis and complete spectrum as the WFSX file.
 
+The metadata mapping requires `schema_version=1`; missing or unsupported versions fail before file access. Every raw spin record must also carry a finite, positive weight matching its checked k-point header weight. This prevents a later collinear channel from hiding an invalid earlier weight.
+
 Each yielded `WFSXBlock` is one complete `(k-point, spin)` record in original file order. Its `coefficients` has AO-by-state shape `(nbasis, nbasis)` and working dtype `complex128`; `eigenvalues` has shape `(nbasis,)` and is shifted to eV relative to Ef. `coefficient_dtype` and `energy_dtype` preserve the source array dtype names, so the working cast does not imply greater source precision. The block also provides `original_index`, `kpoint_index`, `spin`, fractional `kpoint`, `source_weight`, ordered `state_ids` and `original_state_ids`.
 
 For `nspin=2`, spin channels 0 and 1 are separate records. For `nspin=4` and `nspin=8`, each record is a full spinor basis with interleaved up/down AO slots and `nbasis=2*no_u`; these are not scalar channels. Coefficients use the SIESTA lattice gauge and retain the source's nonorthogonal S-normalization. The reader does not Euclidean-renormalize the columns or construct/return an overlap matrix. A caller retaining blocks across iterator steps must stage them explicitly; the reader keeps only header metadata and one record workspace.
 
-The `with parser.open()` context owns the source and closes it on exhaustion, early exit, or an iteration error. Metadata is validated before the WFSX file is opened. Missing metadata/provenance raises `MissingMetadata`; inconsistent declarations or records raise `InconsistentMetadata`. This stream also reports `IncompleteSpectrum`, `InvalidKWeights`, `UnsupportedSpinMode`, and `UnknownGauge`. HamiltonIO defines additional owned error categories for coordinate mapping and downstream spectral preparation; this stream alone does not perform symmetry reduction or operator modifications.
+The `with parser.open()` context owns the source and closes it on exhaustion, early exit, or an iteration error. A canceled iterator that has not yielded can be replaced within the same open context. Metadata is validated before the WFSX file is opened. Missing metadata/provenance raises `MissingMetadata`; inconsistent declarations or records raise `InconsistentMetadata`. This stream also reports `IncompleteSpectrum`, `InvalidKWeights`, `UnsupportedSpinMode`, and `UnknownGauge`. Native header/record parsing failures become `IncompleteSpectrum` with the original exception chained and owned handles closed. HamiltonIO defines additional owned error categories for coordinate mapping and downstream spectral preparation; this stream alone does not perform symmetry reduction or operator modifications.
 
 This is the package API for complete WFSX streaming. Do not use the imported legacy reader's `SiestaWFSXParser.read()`/`WFSXData` interface; it is replaced by this explicit-metadata, context-managed API. The existing `SislWFSXWrapper` documentation above is retained pending its separately scoped migration.
 

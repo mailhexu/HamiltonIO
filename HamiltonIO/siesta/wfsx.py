@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
+from inspect import GEN_CLOSED, getgeneratorstate
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping
@@ -95,6 +96,7 @@ class WFSXMetadata:
     sequences are copied once and made immutable; no eigenstates are retained.
     """
 
+    schema_version: int
     cell_angstrom: np.ndarray
     positions_angstrom: np.ndarray
     atom_symbols: tuple[str, ...]
@@ -116,6 +118,15 @@ class WFSXMetadata:
     def from_mapping(cls, data: Mapping[str, Any]) -> WFSXMetadata:
         if not isinstance(data, Mapping):
             raise MissingMetadata("metadata: supply WFSXMetadata or a mapping")
+        schema_version = _required(data, "schema_version")
+        if (
+            not isinstance(schema_version, int)
+            or isinstance(schema_version, bool)
+            or schema_version != 1
+        ):
+            raise InconsistentMetadata(
+                "schema_version: require supported integer version 1"
+            )
         cell = _array(_required(data, "cell_angstrom"), (3, 3), "cell_angstrom")
         if abs(np.linalg.det(cell)) < 1e-12:
             raise InconsistentMetadata("cell_angstrom: lattice must be nonsingular")
@@ -208,6 +219,7 @@ class WFSXMetadata:
                 "scalar_symmetry: require explicit boolean declarations"
             )
         return cls(
+            schema_version,
             cell,
             positions,
             symbols,
@@ -288,12 +300,14 @@ class WFSXSource:
         import sisl
 
         self.metadata = metadata
+        self.path = path
         self._closed = False
         self._iterator = None
-        self._reader = sisl.get_sile(
-            str(path), lattice=sisl.Lattice(metadata.cell_angstrom)
-        )
+        self._reader = None
         try:
+            self._reader = sisl.get_sile(
+                str(path), lattice=sisl.Lattice(metadata.cell_angstrom)
+            )
             self.nspin, no_u, self.nk, self.gamma_only = self._reader.read_sizes()
             if self.nspin != metadata.nspin:
                 raise UnsupportedSpinMode(
@@ -357,8 +371,16 @@ class WFSXSource:
             ).T
             self.kpoints.flags.writeable = False
             self.source_weights.flags.writeable = False
+        except WFSXError:
+            raise
+        except Exception as error:
+            raise IncompleteSpectrum(
+                f"file {path}: native header/basis parse failed; "
+                "re-export a complete valid WFSX file and correct its metadata"
+            ) from error
         finally:
-            _close_reader(self._reader)
+            if self._reader is not None:
+                _close_reader(self._reader)
 
     def close(self) -> None:
         """Close the source and its active generator, including early exits."""
@@ -375,6 +397,11 @@ class WFSXSource:
         """Yield complete records in original file order; retain blocks explicitly."""
         if self._closed:
             raise InconsistentMetadata("source is closed; open a new source context")
+        if (
+            self._iterator is not None
+            and getgeneratorstate(self._iterator) == GEN_CLOSED
+        ):
+            self._iterator = None
         if self._iterator is not None:
             raise InconsistentMetadata(
                 "source already has an active iterator; close it before restarting"
@@ -396,6 +423,19 @@ class WFSXSource:
                 ):
                     raise InconsistentMetadata(
                         f"record {ordinal}: k/spin differs from WFSX header; re-export consistent records"
+                    )
+                source_weight = float(state.info["weight"])
+                if (
+                    not np.isfinite(source_weight)
+                    or source_weight <= 0
+                    or not np.isclose(
+                        source_weight, self.source_weights[ik], atol=1e-8, rtol=0
+                    )
+                ):
+                    raise InvalidKWeights(
+                        f"file {self.path}: record {ordinal} k={kpoint.tolist()} spin={spin} "
+                        f"weight={source_weight}: correct finite positive per-channel weights "
+                        "to match the original per-k export weight and re-export"
                     )
                 if state.info.get("gauge") != self.metadata.gauge:
                     raise UnknownGauge(
@@ -456,7 +496,7 @@ class WFSXSource:
                     ik,
                     spin,
                     kpoint,
-                    float(state.info["weight"]),
+                    source_weight,
                     expected_ids,
                     original_ids,
                     energies,
@@ -468,6 +508,18 @@ class WFSXSource:
                 raise IncompleteSpectrum(
                     f"records: expected {self.nk * len(self.channels)}, read {count}"
                 )
+        except WFSXError:
+            raise
+        except Exception as error:
+            expected_k = self.kpoints[
+                min(count // len(self.channels), self.nk - 1)
+            ].tolist()
+            expected_spin = self.channels[count % len(self.channels)]
+            raise IncompleteSpectrum(
+                f"file {self.path}: record {count} k={expected_k} spin={expected_spin}: "
+                "native record parse failed; correct stored k/spin/state records "
+                "and re-export the complete valid spectrum"
+            ) from error
         finally:
             try:
                 raw.close()

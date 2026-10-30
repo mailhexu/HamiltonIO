@@ -11,15 +11,6 @@ import pytest
 sisl = pytest.importorskip("sisl")
 
 
-def test_missing_metadata_is_rejected_before_file_access(tmp_path: Path):
-    from HamiltonIO.siesta.wfsx import MissingMetadata, SiestaWFSXParser
-
-    missing = tmp_path / "absent.WFSX"
-    with pytest.raises(MissingMetadata, match="cell_angstrom"):
-        SiestaWFSXParser(missing, metadata={})
-    assert not missing.exists()
-
-
 @pytest.fixture
 def fixture_root():
     configured = os.environ.get("TB2J_WFSX_FIXTURES")
@@ -36,6 +27,7 @@ def metadata_for(case: Path):
         fixture["spin"],
     )
     return {
+        "schema_version": 1,
         "cell_angstrom": structure["cell_angstrom"],
         "positions_angstrom": structure["positions_angstrom"],
         "atom_symbols": structure["atom_symbols"],
@@ -138,6 +130,7 @@ def _copy_fixture_wfsx(fixture_root: Path, tmp_path: Path, fixture_name: str):
 @pytest.mark.parametrize(
     "field",
     [
+        "schema_version",
         "cell_angstrom",
         "positions_angstrom",
         "atom_symbols",
@@ -335,6 +328,44 @@ def _rewrite_wfsx_records(path: Path, update_records):
             stream.write_record(record)
 
 
+def test_band_filtered_export_is_rejected_before_streaming(fixture_root, tmp_path):
+    from HamiltonIO.siesta.wfsx import IncompleteSpectrum, SiestaWFSXParser
+
+    source, metadata, manifest = _copy_fixture_wfsx(
+        fixture_root, tmp_path, "scalar_nspin1"
+    )
+    no_u = manifest["states"]["no_u"]
+    nk = manifest["states"]["nk"]
+
+    def omit_last_band(records):
+        # Test-only Fortran payload surgery: retain a valid 17-state export
+        # of the original 18-orbital basis, with each group count corrected.
+        filtered = records[:4]
+        cursor = 4
+        for _ in range(nk):
+            header = records[cursor : cursor + 3]
+            assert [record.nbytes for record in header] == [36, 4, 4]
+            assert header[2].view(np.int32)[0] == no_u
+            header[2].view(np.int32)[0] = no_u - 1
+            filtered.extend(header)
+            filtered.extend(records[cursor + 3 : cursor + 3 + 3 * (no_u - 1)])
+            cursor += 3 + 3 * no_u
+        assert cursor == len(records)
+        records[:] = filtered
+
+    _rewrite_wfsx_records(source, omit_last_band)
+    reader = sisl.get_sile(str(source), lattice=sisl.Lattice(metadata["cell_angstrom"]))
+    np.testing.assert_array_equal(reader.read_info()[2], np.full((1, nk), no_u - 1))
+    raw = reader.yield_eigenstate()
+    try:
+        assert next(raw).state.shape == (no_u - 1, no_u)
+    finally:
+        raw.close()
+    with pytest.raises(IncompleteSpectrum, match="filters"):
+        with SiestaWFSXParser(source, metadata).open():
+            pytest.fail("a filtered, non-square spectrum was accepted")
+
+
 def _assert_actionable_record_error(error, field):
     message = str(error.value).lower()
     assert "record" in message
@@ -451,3 +482,91 @@ def test_nonfinite_coefficient_error_closes_handle_and_allows_reopen(
             _assert_actionable_record_error(error, "coefficient")
             assert not _open_descriptors_for(source)
         assert not _open_descriptors_for(source)
+
+
+@pytest.mark.parametrize("version", [2, "1", True])
+def test_unsupported_metadata_schema_is_rejected_before_file_access(
+    fixture_root, tmp_path, version
+):
+    from HamiltonIO.siesta.wfsx import InconsistentMetadata, SiestaWFSXParser
+
+    metadata, _ = metadata_for(fixture_root / "scalar_nspin1")
+    metadata["schema_version"] = version
+    with pytest.raises(InconsistentMetadata, match="schema_version"):
+        SiestaWFSXParser(tmp_path / "absent.WFSX", metadata)
+
+
+@pytest.mark.parametrize("weight", [float("nan"), -1.0, 2.0])
+def test_every_collinear_channel_weight_is_validated(fixture_root, tmp_path, weight):
+    from HamiltonIO.siesta.wfsx import InvalidKWeights, SiestaWFSXParser
+
+    source, metadata, _ = _copy_fixture_wfsx(
+        fixture_root, tmp_path, "collinear_nspin2_full"
+    )
+
+    def corrupt_first_channel(records):
+        header = next(record for record in records if record.nbytes == 36)
+        np.frombuffer(header, dtype=np.float64, count=1, offset=28)[0] = weight
+
+    _rewrite_wfsx_records(source, corrupt_first_channel)
+    # sisl's header projection keeps only the second spin's weight.
+    reader = sisl.get_sile(str(source), lattice=sisl.Lattice(metadata["cell_angstrom"]))
+    np.testing.assert_array_equal(reader.read_info()[1], np.ones(5))
+    with pytest.raises(InvalidKWeights) as error:
+        with SiestaWFSXParser(source, metadata).open() as stream:
+            next(stream.iter_eigenstates())
+    _assert_actionable_record_error(error, "weight")
+    assert not _open_descriptors_for(source)
+
+
+def test_native_stored_spin_failure_has_an_owned_category(fixture_root, tmp_path):
+    from HamiltonIO.siesta.wfsx import IncompleteSpectrum, SiestaWFSXParser
+
+    source, metadata, _ = _copy_fixture_wfsx(
+        fixture_root, tmp_path, "collinear_nspin2_full"
+    )
+
+    def corrupt_stored_spin(records):
+        index = next(
+            index for index, record in enumerate(records) if record.nbytes == 36
+        )
+        spin = records[index + 1].view(np.int32)
+        assert spin.tolist() == [1]
+        spin[0] = 3
+
+    _rewrite_wfsx_records(source, corrupt_stored_spin)
+    with pytest.raises(IncompleteSpectrum) as error:
+        with SiestaWFSXParser(source, metadata).open() as stream:
+            next(stream.iter_eigenstates())
+    assert error.value.__cause__ is not None
+    assert source.name in str(error.value)
+    _assert_actionable_record_error(error, "spin")
+    assert not _open_descriptors_for(source)
+
+
+def test_native_header_read_failure_has_an_owned_category(fixture_root, tmp_path):
+    from HamiltonIO.siesta.wfsx import IncompleteSpectrum, SiestaWFSXParser
+
+    source, metadata, _ = _copy_fixture_wfsx(fixture_root, tmp_path, "scalar_nspin1")
+    source.write_bytes(source.read_bytes()[:16])
+    with pytest.raises(IncompleteSpectrum) as error:
+        with SiestaWFSXParser(source, metadata).open():
+            pytest.fail("truncated header was accepted")
+    assert error.value.__cause__ is not None
+    assert source.name in str(error.value)
+    assert "header" in str(error.value).lower()
+    assert not _open_descriptors_for(source)
+
+
+def test_cancel_before_first_next_allows_a_new_iterator(fixture_root, tmp_path):
+    from HamiltonIO.siesta.wfsx import SiestaWFSXParser
+
+    source, metadata, _ = _copy_fixture_wfsx(fixture_root, tmp_path, "scalar_nspin1")
+    with SiestaWFSXParser(source, metadata).open() as stream:
+        cancelled = stream.iter_eigenstates()
+        cancelled.close()
+        iterator = stream.iter_eigenstates()
+        assert next(iterator).original_index == 0
+        iterator.close()
+        assert next(stream.iter_eigenstates()).original_index == 0
+    assert not _open_descriptors_for(source)
