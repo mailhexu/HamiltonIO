@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## 0.3.9
+
+### SIESTA
+
+- Stream complete scalar, collinear, and spinor `.WFSX` eigenstates through
+  `SiestaWFSXParser(path, metadata).open(...)`, without loading H/S
+  operators. Structure, Fermi energy, and mesh conventions come from explicit
+  producer metadata.
+- `SislParser(sparse=True)` evaluates H(k) and S(k) without building dense
+  real-space arrays, and supports on-demand H(R) and on-site H(0). Dense
+  parsing also supports four-component noncollinear Hamiltonians.
+
 ### Wannier90 Wigner-Seitz weights (ws-weights epic, stories 026-030)
 
 - **Fixed**: `WannierHam.gen_ham` now divides by the Wannier-Seitz degeneracy
