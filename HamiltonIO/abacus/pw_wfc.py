@@ -4,8 +4,7 @@ Reads the per-k planewave wavefunction files written by ABACUS
 (``out_wfc_pw 1`` -> ``OUT.${suffix}/WAVEFUNC${K}.txt``) together with
 the band eigenvalues (``out_band 1`` -> ``BANDS_1.dat``) and the k-point
 list (``OUT.${suffix}/kpoints``), and aggregates them into a single
-:class:`AbacusPWData` object mirroring
-:class:`HamiltonIO.siesta.wfsx.WFSXData`.
+:class:`AbacusPWData` object.
 
 Conventions of the data produced here (matching what ABACUS stores):
 

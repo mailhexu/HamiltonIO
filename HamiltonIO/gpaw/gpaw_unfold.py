@@ -11,9 +11,8 @@ Two routes into the unfolding package's interfaces (story 017):
     ``hs_and_eigen(k) -> (H, S)`` at any supercell fractional k-point.
 
 ``GpawPWParser``
-    Planewave eigendata from a ``mode='all'`` ``.gpw`` restart,
-    mirroring the SIESTA :class:`~HamiltonIO.siesta.wfsx.WFSXData`
-    surface: fractional k-points, eigenvalues (eV), and per-k expansion
+    Planewave eigendata from a ``mode='all'`` ``.gpw`` restart:
+    fractional k-points, eigenvalues (eV), and per-k expansion
     coefficients on the stored plane-wave grids together with their
     integer G vectors (consumable by ``unfolding.pw_unfolder``).
 
@@ -268,7 +267,7 @@ class GpawPWData:
         Supercell fractional k-points of the stored (symmetry-off) grid.
     kpoints_cart : (nk, 3) float ndarray
         Cartesian k-points in 1/Angstrom including the 2*pi factor,
-        ``k_cart = k_frac @ 2*pi*inv(cell).T`` (WFSXData convention).
+        ``k_cart = k_frac @ 2*pi*inv(cell).T``.
     eigenvalues : (nk, nband) float ndarray
         Eigenvalues in eV, GPAW-native (absolute, not Fermi-shifted).
     coefficients : tuple of (nband, npw_k) complex ndarrays

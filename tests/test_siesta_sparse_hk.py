@@ -56,7 +56,9 @@ def _models(fdf, **kwargs):
 
 
 @pytest.mark.parametrize("orth", [False, True])
-@pytest.mark.parametrize("spin", ["unpolarized", "polarized", "spin-orbit"])
+@pytest.mark.parametrize(
+    "spin", ["unpolarized", "polarized", "non-collinear", "spin-orbit"]
+)
 def test_sparse_hk_matches_dense(tmp_path, spin, orth):
     fdf = _write_siesta(tmp_path, spin)
     dense = _models(fdf, orth=orth)
@@ -82,7 +84,9 @@ def test_sparse_rejects_split_soc(tmp_path):
         SislParser(fdf_fname=fdf, read_H_soc=True, sparse=True).get_model()
 
 
-@pytest.mark.parametrize("spin", ["unpolarized", "polarized", "spin-orbit"])
+@pytest.mark.parametrize(
+    "spin", ["unpolarized", "polarized", "non-collinear", "spin-orbit"]
+)
 def test_sparse_real_space_accessors(tmp_path, spin):
     fdf = _write_siesta(tmp_path, spin)
     for dense, sparse in zip(_models(fdf), _models(fdf, sparse=True)):
@@ -100,7 +104,6 @@ def test_sparse_real_space_accessors(tmp_path, spin):
 
 
 def test_sparse_noncollinear_real_space_fourier_transform(tmp_path):
-    # The dense parser currently cannot read sisl's four-component NC layout.
     model, = _models(_write_siesta(tmp_path, "non-collinear"), sparse=True)
     for k in _KPTS:
         reconstructed = sum(
