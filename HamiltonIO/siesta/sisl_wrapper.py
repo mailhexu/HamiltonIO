@@ -39,6 +39,7 @@ class SiestaHamiltonian(LCAOHamiltonian):
         spin_channel=None,
         orb_dict=None,
         split_soc=False,
+        use_sisl_hk=False,
     ):
         """
         Hamiltonian object for Siesta
@@ -69,6 +70,9 @@ class SiestaHamiltonian(LCAOHamiltonian):
             Spin channel (0 for up, 1 for down) for spin-polarized calculations
         orb_dict: dict
             Dictionary mapping atom index to list of orbital names (for SIESTA)
+        use_sisl_hk: bool
+            compute H(k) and S(k) with sisl directly from the sparse matrices of
+            sisl_hamiltonian. HR and SR may then be None.
         """
 
         super().__init__(
@@ -84,13 +88,46 @@ class SiestaHamiltonian(LCAOHamiltonian):
             nel=nel,
             orth=orth,
             orb_dict=orb_dict,
-            split_soc=split_soc
+            split_soc=split_soc,
         )
         self._name = "SIESTA"
         self.R2kfactor = 2j * np.pi
         self.sisl_hamiltonian = sisl_hamiltonian
         self.spin_channel = spin_channel
-        self.use_sisl_implementation_hk_eigen = False
+        self.use_sisl_implementation_hk_eigen = use_sisl_hk
+
+    def get_hamR(self, R):
+        """Return one dense real-space block, without expanding all sparse images."""
+        if self._HR is not None:
+            return super().get_hamR(R)
+
+        iR = self.get_Ridx(R)
+        ham = self.sisl_hamiltonian
+        no = ham.geometry.no
+        columns = slice(iR * no, (iR + 1) * no)
+
+        def component(index):
+            return ham.tocsr(index)[:, columns].toarray()
+
+        if self.spin_channel is not None:
+            return component(self.spin_channel)
+        if not (ham.spin.is_spinorbit or ham.spin.is_noncolinear):
+            return component(0)
+
+        # Match the interleaved spin ordering used by sisl and the dense parser.
+        ncomponents = 8 if ham.spin.is_spinorbit else 4
+        parts = [component(i) for i in range(ncomponents)]
+        block = np.empty((2 * no, 2 * no), dtype=complex)
+        block[::2, ::2] = parts[0]
+        block[1::2, 1::2] = parts[1]
+        block[::2, 1::2] = parts[2] + 1j * parts[3]
+        if ham.spin.is_spinorbit:
+            block[::2, ::2] += 1j * parts[4]
+            block[1::2, 1::2] += 1j * parts[5]
+            block[1::2, ::2] = parts[6] + 1j * parts[7]
+        else:
+            block[1::2, ::2] = parts[2] - 1j * parts[3]
+        return block
 
     def gen_ham(self, k, convention=2):
         """
@@ -164,7 +201,9 @@ class SiestaHamiltonian(LCAOHamiltonian):
             return Hk, Sk
 
         except Exception:
-            # If sisl fails, fall back to parent implementation
+            # If sisl fails, fall back to the dense H(R), S(R) if they were built
+            if self._HR is None:
+                raise
             return super().gen_ham(k, convention=convention)
 
 
@@ -173,13 +212,24 @@ class SislParser:
     Siesta Hamiltonian parser using sisl as backend
     """
 
-    def __init__(self, fdf_fname=None, ispin=None, read_H_soc=False, orth=False):
+    def __init__(
+        self, fdf_fname=None, ispin=None, read_H_soc=False, orth=False, sparse=False
+    ):
+        """
+        :param sparse: if True, the model computes H(k) and S(k) with sisl directly
+            from the sparse SIESTA matrices and the dense real-space arrays H(R) and
+            S(R) (nR x nbasis x nbasis each) are not built. This saves memory for
+            large cells or many supercell images; H(k) and S(k) are the same. The
+            model's HR and SR are then None; read_H_soc and ispin='merge' are not
+            supported.
+        """
         self.fdf = sisl.get_sile(fdf_fname)
         self.ham = self.fdf.read_hamiltonian()
         self.spin = self.ham.spin
         self.ispin = ispin
         self.read_H_soc = read_H_soc
         self.orth = orth
+        self.sparse = sparse
 
     def get_model(self):
         self.read_spin(self.ispin)
@@ -187,7 +237,14 @@ class SislParser:
         orbs, nbasis, norb = self.read_basis()
         Rlist = self.read_Rlist(self.geom)
         self.nR = len(Rlist)
-        HR, SR = self.read_HS(self.nR, norb)
+        if self.sparse:
+            if self.read_H_soc or self.ispin == "merge":
+                raise ValueError(
+                    "read_H_soc and ispin='merge' need the dense H(R); use sparse=False."
+                )
+            HR, SR = None, None
+        else:
+            HR, SR = self.read_HS(self.nR, norb)
         nel = self.read_nel(fdf=self.fdf)
         HR_soc = None
         HR_nosoc = None
@@ -228,12 +285,14 @@ class SislParser:
                 orth=self.orth,
                 sisl_hamiltonian=self.ham,
                 orb_dict=self.orb_dict,
-                split_soc=self.read_H_soc
+                split_soc=self.read_H_soc,
+                use_sisl_hk=self.sparse,
             )
             return model
         else:
+            HR_up, HR_dn = (None, None) if HR is None else HR
             model_up = SiestaHamiltonian(
-                HR=HR[0],
+                HR=HR_up,
                 SR=SR,
                 Rlist=Rlist,
                 nbasis=nbasis,
@@ -247,9 +306,10 @@ class SislParser:
                 sisl_hamiltonian=self.ham,
                 spin_channel=0,  # Spin up channel
                 orb_dict=self.orb_dict,
+                use_sisl_hk=self.sparse,
             )
             model_down = SiestaHamiltonian(
-                HR=HR[1],
+                HR=HR_dn,
                 SR=SR,
                 Rlist=Rlist,
                 nbasis=nbasis,
@@ -263,6 +323,7 @@ class SislParser:
                 sisl_hamiltonian=self.ham,
                 spin_channel=1,  # Spin down channel
                 orb_dict=self.orb_dict,
+                use_sisl_hk=self.sparse,
             )
             model = (model_up, model_down)
             if self.ispin is not None:
@@ -272,7 +333,12 @@ class SislParser:
         return model
 
     def read_Rlist(self, fdf):
-        return self.geom.sc_off
+        # The interaction shells are the sparse Hamiltonian's own supercell
+        # offsets. The fdf geometry carries no supercell information (its
+        # sc_off is always the single [[0, 0, 0]] row), so deriving the
+        # shells from it truncates every k-sampled .HSX to a single R block
+        # and crashes read_HS with a reshape ValueError.
+        return self.ham.lattice.sc_off
 
     def read_so_strength(self, fdf):
         return fdf.get("Spin.OrbitStrength", default=1.0)
